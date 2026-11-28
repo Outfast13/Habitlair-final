@@ -1,0 +1,78 @@
+name: Build APK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      # JDK first: the preinstalled Android tools need Java 17, and a wrong default Java is what breaks sdkmanager.
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # Use the SDK that comes with the runner. We only (1) accept the licences by writing the licence files,
+      # so Gradle may download any missing SDK piece itself, and (2) make the folder writable for that.
+      - name: Prepare the preinstalled Android SDK
+        run: |
+          export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "SDK at $ANDROID_SDK_ROOT"
+          sudo mkdir -p "$ANDROID_SDK_ROOT/licenses"
+          printf '\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n601085b94cd77f0b54ff86406957099ebe79c4d6\ne9acab5b5fbb560a72cfaecce8946896ff6aab9d\n' | sudo tee "$ANDROID_SDK_ROOT/licenses/android-sdk-license" > /dev/null
+          printf '\n84831b9409646a918e30573bab4c9c91346d8abd\n' | sudo tee "$ANDROID_SDK_ROOT/licenses/android-sdk-preview-license" > /dev/null
+          sudo chown -R "$(id -u):$(id -g)" "$ANDROID_SDK_ROOT" || true
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+
+      # Best effort only: never fails the job. Gradle downloads anything still missing.
+      - name: Make sure platform 36 is present (best effort)
+        continue-on-error: true
+        run: |
+          SDKM="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKM" ]; then
+            "$SDKM" --sdk_root="$ANDROID_SDK_ROOT" "platforms;android-36" "build-tools;36.0.0" || true
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.13
+
+      - name: Build debug APK
+        run: gradle :app:assembleDebug --stacktrace
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: HabitLair-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      # Optional: an R8-optimised build that feels much smoother than debug (signed with the debug key, installs normally).
+      - name: Build optimised APK (smoother)
+        continue-on-error: true
+        run: gradle :app:assembleRelease --stacktrace
+
+      - name: Upload optimised APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: HabitLair-optimised-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: ignore
