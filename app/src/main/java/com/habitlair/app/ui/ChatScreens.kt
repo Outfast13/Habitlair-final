@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
@@ -142,7 +143,6 @@ fun AiChatScreen(nav: NavController) {
     LaunchedEffect(handoff) { handoff?.let { input = it; container.chatPrompt.value = null } }
     LaunchedEffect(Unit) { vm.toasts.collect { snack.showSnackbar(it) } }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.refreshStatus() }
-    // First time in the AI tab without a connected AI: ask the person to set one up
     LaunchedEffect(configured, appSettings?.aiSetupSeen) { if (configured == false && appSettings?.aiSetupSeen == false) showSetup = true }
     LaunchedEffect(messages.size, sending) {
         val n = messages.size + if (sending) 1 else 0
@@ -397,8 +397,6 @@ fun AiHistoryScreen(nav: NavController) {
     }
 }
 
-
-/** First-run setup: pick a provider, paste a key, choose from every available model, test and save. */
 @Composable
 private fun AiSetupSheet(onClose: (saved: Boolean) -> Unit) {
     val c = LocalContainer.current
