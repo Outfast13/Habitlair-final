@@ -1,9 +1,7 @@
 package com.habitlair.app.widget
 
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.DpSize
@@ -16,16 +14,18 @@ import androidx.glance.GlanceTheme
 import androidx.glance.Image
 import androidx.glance.ImageProvider
 import androidx.glance.LocalSize
+import androidx.glance.action.Action
+import androidx.glance.action.ActionParameters
+import androidx.glance.action.actionParametersOf
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
 import androidx.glance.appwidget.LinearProgressIndicator
 import androidx.glance.appwidget.SizeMode
-import androidx.glance.appwidget.action.actionSendBroadcast
+import androidx.glance.appwidget.action.ActionCallback
+import androidx.glance.appwidget.action.actionRunCallback
 import androidx.glance.appwidget.action.actionStartActivity
 import androidx.glance.appwidget.cornerRadius
-import androidx.glance.appwidget.lazy.LazyColumn
-import androidx.glance.appwidget.lazy.items
 import androidx.glance.appwidget.provideContent
 import androidx.glance.appwidget.updateAll
 import androidx.glance.background
@@ -49,20 +49,27 @@ import com.habitlair.app.MainActivity
 import com.habitlair.app.R
 import com.habitlair.app.data.Dates
 import com.habitlair.app.data.HabitType
+import com.habitlair.app.data.isScheduled
 import com.habitlair.app.data.progressLabel
 import com.habitlair.app.data.step
-import com.habitlair.app.data.isScheduled
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 
-const val ACTION_WIDGET_TOGGLE = "com.habitlair.WIDGET_TOGGLE"
-const val EXTRA_ITEM_ID = "item_id"
-const val EXTRA_ITEM_TASK = "item_is_task"
+val KindKey = ActionParameters.Key<Int>("widget_kind")
+val IdKey = ActionParameters.Key<Long>("widget_id")
+val HabitKey = ActionParameters.Key<Long>("widget_habit")
 
-data class WidgetItem(val id: Long, val isTask: Boolean, val title: String, val subtitle: String, val done: Boolean, val opensApp: Boolean = false) {
-    val listId: Long get() = if (isTask) id + (1L shl 40) else id
-}
+const val KIND_HABIT = 0
+const val KIND_TASK = 1
+const val KIND_SUB = 2
+
+/** One line of the widget: a habit, a task, or one item of a checklist habit. */
+data class WidgetItem(
+    val kind: Int, val id: Long, val habitId: Long, val title: String, val subtitle: String,
+    val done: Boolean, val opensApp: Boolean = false
+)
 
 private class Palette(
     val bg: ColorProvider, val text: ColorProvider, val muted: ColorProvider,
@@ -87,42 +94,54 @@ private fun paletteFor(style: Int): Palette = when (style) {
 
 /** Shared by the three widgets; only the colour palette differs. Resizes from 2 icons wide upwards. */
 abstract class BaseHabitWidget(private val style: Int) : GlanceAppWidget() {
-    override val sizeMode = SizeMode.Responsive(setOf(DpSize(110.dp, 110.dp), DpSize(180.dp, 140.dp), DpSize(260.dp, 200.dp)))
+    override val sizeMode = SizeMode.Responsive(
+        setOf(
+            DpSize(110.dp, 110.dp), DpSize(110.dp, 220.dp),
+            DpSize(180.dp, 140.dp), DpSize(180.dp, 260.dp), DpSize(180.dp, 380.dp),
+            DpSize(260.dp, 200.dp), DpSize(260.dp, 320.dp), DpSize(260.dp, 440.dp)
+        )
+    )
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
-        val c = (context.applicationContext as HabitLairApp).container
-        val day = Dates.today()
-        val doneIds = c.db.habits().doneIds(day).toSet()
-        val progress = c.db.habits().allProgress().filter { it.epochDay == day }.associate { it.habitId to it.value }
-        val subs = c.db.habits().allSubs().groupBy { it.habitId }
-        val subDoneToday = c.db.habits().allSubDone().filter { it.epochDay == day }.map { it.subId }.toSet()
-        val habits = c.db.habits().all()
-            .filter { !it.archived && it.isScheduled(day) }
-            .sortedWith(compareBy({ it.sortOrder }, { it.id }))
-            .map { h ->
-                val time = if (h.timeMinutes != null) " · " + Dates.fmtTime(h.timeMinutes) else ""
-                val sub = when (h.type) {
-                    HabitType.NUMERIC, HabitType.TIMER -> h.progressLabel(progress[h.id] ?: 0.0) + time
-                    HabitType.CHECKLIST -> {
-                        val list = subs[h.id].orEmpty()
-                        "Checklist " + list.count { it.id in subDoneToday } + "/" + list.size + time
-                    }
-                    else -> "Habit$time"
-                }
-                // yes/no and numeric habits are changed right from the widget; timers and checklists open the app
-                WidgetItem(h.id, false, h.name, sub, h.id in doneIds, opensApp = h.type == HabitType.TIMER || h.type == HabitType.CHECKLIST)
-            }
-        val tasks = c.db.tasks().all()
-            .filter { it.parentId == null && it.dueEpochDay != null && (it.dueEpochDay == day || (it.dueEpochDay < day && !it.done)) }
-            .sortedBy { it.sortOrder }
-            .map { t ->
-                val sub = if (t.dueEpochDay != null && t.dueEpochDay < day) "Task · overdue" else "Task · due today"
-                WidgetItem(t.id, true, t.title, sub, t.done)
-            }
-        val items = habits + tasks
+        val items = loadItems(context)
         val dateText = LocalDate.now().format(DateTimeFormatter.ofPattern("EEEE, MMM d"))
         provideContent { GlanceTheme { WidgetContent(context, items, dateText, paletteFor(style)) } }
     }
+}
+
+private suspend fun loadItems(context: Context): List<WidgetItem> {
+    val c = (context.applicationContext as HabitLairApp).container
+    val day = Dates.today()
+    val doneIds = c.db.habits().doneIds(day).toSet()
+    val progress = c.db.habits().allProgress().filter { it.epochDay == day }.associate { it.habitId to it.value }
+    val subs = c.db.habits().allSubs().groupBy { it.habitId }
+    val subDoneToday = c.db.habits().allSubDone().filter { it.epochDay == day }.map { it.subId }.toSet()
+    val out = mutableListOf<WidgetItem>()
+    c.db.habits().all()
+        .filter { !it.archived && it.isScheduled(day) }
+        .sortedWith(compareBy({ it.sortOrder }, { it.id }))
+        .forEach { h ->
+            val time = if (h.timeMinutes != null) " · " + Dates.fmtTime(h.timeMinutes) else ""
+            val list = subs[h.id].orEmpty()
+            val sub = when (h.type) {
+                HabitType.NUMERIC, HabitType.TIMER -> h.progressLabel(progress[h.id] ?: 0.0) + time
+                HabitType.CHECKLIST -> "Checklist " + list.count { it.id in subDoneToday } + "/" + list.size + time
+                else -> "Habit$time"
+            }
+            // yes/no and numeric habits change right in the widget; checklist items are ticked individually; timers open the app
+            out += WidgetItem(KIND_HABIT, h.id, h.id, h.name, sub, h.id in doneIds, opensApp = h.type == HabitType.TIMER || h.type == HabitType.CHECKLIST)
+            if (h.type == HabitType.CHECKLIST) list.forEach { s ->
+                out += WidgetItem(KIND_SUB, s.id, h.id, s.title, "", s.id in subDoneToday)
+            }
+        }
+    c.db.tasks().all()
+        .filter { it.parentId == null && it.dueEpochDay != null && (it.dueEpochDay == day || (it.dueEpochDay < day && !it.done)) }
+        .sortedBy { it.sortOrder }
+        .forEach { t ->
+            val sub = if (t.dueEpochDay != null && t.dueEpochDay < day) "Task · overdue" else "Task · due today"
+            out += WidgetItem(KIND_TASK, t.id, 0L, t.title, sub, t.done)
+        }
+    return out
 }
 
 class DynamicWidget : BaseHabitWidget(0)
@@ -141,13 +160,21 @@ suspend fun updateAllWidgets(ctx: Context) {
 
 @Composable
 private fun WidgetContent(context: Context, items: List<WidgetItem>, dateText: String, p: Palette) {
-    val compact = LocalSize.current.width < 170.dp
-    val total = items.size
-    val done = items.count { it.done }
+    val size = LocalSize.current
+    val compact = size.width < 170.dp
+    val topLevel = items.filter { it.kind != KIND_SUB }
+    val total = topLevel.size
+    val done = topLevel.count { it.done }
     val openApp = actionStartActivity(Intent(context, MainActivity::class.java))
-    Column(
-        modifier = GlanceModifier.fillMaxSize().background(p.bg).cornerRadius(22.dp).padding(if (compact) 10.dp else 14.dp)
-    ) {
+
+    // Plain rows (no scrolling list) so every tap is handled by the widget itself; the rows that fit are shown.
+    val headerH = if (compact) 56.dp else 84.dp
+    val rowH = if (compact) 38.dp else 48.dp
+    val maxRows = ((size.height - headerH).value / rowH.value).toInt().coerceAtLeast(1)
+    val shown = if (items.size > maxRows) items.take((maxRows - 1).coerceAtLeast(1)) else items
+    val hidden = items.size - shown.size
+
+    Column(modifier = GlanceModifier.fillMaxSize().background(p.bg).cornerRadius(22.dp).padding(if (compact) 10.dp else 14.dp)) {
         Row(modifier = GlanceModifier.fillMaxWidth().clickable(openApp), verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = GlanceModifier.defaultWeight()) {
                 Text("Today", style = TextStyle(fontWeight = FontWeight.Bold, fontSize = if (compact) 16.sp else 20.sp, color = p.text))
@@ -164,76 +191,77 @@ private fun WidgetContent(context: Context, items: List<WidgetItem>, dateText: S
         if (items.isEmpty()) {
             Text("Nothing scheduled today", style = TextStyle(fontSize = 13.sp, color = p.muted))
         } else {
-            LazyColumn(modifier = GlanceModifier.fillMaxSize()) {
-                items(items, itemId = { it.listId }) { item -> WidgetRow(context, item, p, compact) }
-            }
+            shown.forEach { item -> WidgetRow(context, item, p, compact) }
+            if (hidden > 0) Text(
+                "+$hidden more · open the app",
+                modifier = GlanceModifier.fillMaxWidth().padding(top = 4.dp).clickable(openApp),
+                style = TextStyle(fontSize = 12.sp, color = p.muted)
+            )
         }
     }
 }
 
 @Composable
 private fun WidgetRow(context: Context, item: WidgetItem, p: Palette, compact: Boolean) {
-    // An explicit broadcast to our own receiver: one tap anywhere on the row toggles the item.
-    val toggleIntent = Intent(context, WidgetActionReceiver::class.java)
-        .setAction(ACTION_WIDGET_TOGGLE)
-        .setData(Uri.parse("habitlair://toggle/" + (if (item.isTask) "t" else "h") + "/" + item.id))
-        .putExtra(EXTRA_ITEM_ID, item.id)
-        .putExtra(EXTRA_ITEM_TASK, item.isTask)
+    val isSub = item.kind == KIND_SUB
+    val action: Action = if (item.opensApp) actionStartActivity(Intent(context, MainActivity::class.java))
+    else actionRunCallback<WidgetToggleAction>(actionParametersOf(KindKey to item.kind, IdKey to item.id, HabitKey to item.habitId))
     Row(
-        modifier = GlanceModifier.fillMaxWidth().padding(vertical = if (compact) 5.dp else 6.dp)
-            .clickable(if (item.opensApp) actionStartActivity(Intent(context, MainActivity::class.java)) else actionSendBroadcast(toggleIntent)),
+        modifier = GlanceModifier.fillMaxWidth()
+            .padding(start = if (isSub) 14.dp else 0.dp, top = if (compact) 4.dp else 5.dp, bottom = if (compact) 4.dp else 5.dp)
+            .clickable(action),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = GlanceModifier.defaultWeight()) {
             Text(
                 text = item.title,
-                maxLines = if (compact) 2 else 1,
+                maxLines = 1,
                 style = TextStyle(
-                    fontSize = if (compact) 13.sp else 15.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontSize = if (compact || isSub) 13.sp else 15.sp,
+                    fontWeight = if (isSub) FontWeight.Normal else FontWeight.Medium,
                     color = if (item.done) p.muted else p.text,
                     textDecoration = if (item.done) TextDecoration.LineThrough else TextDecoration.None
                 )
             )
-            if (!compact) Text(item.subtitle, maxLines = 1, style = TextStyle(fontSize = 11.sp, color = p.muted))
+            if (!compact && item.subtitle.isNotEmpty()) Text(item.subtitle, maxLines = 1, style = TextStyle(fontSize = 11.sp, color = p.muted))
         }
         Spacer(modifier = GlanceModifier.width(8.dp))
         Image(
             provider = ImageProvider(if (item.done) R.drawable.ic_check_on else R.drawable.ic_check_off),
             contentDescription = if (item.done) "Completed. Tap to undo" else "Not done. Tap to complete",
-            modifier = GlanceModifier.size(if (compact) 24.dp else 28.dp),
+            modifier = GlanceModifier.size(if (compact || isSub) 22.dp else 28.dp),
             colorFilter = ColorFilter.tint(if (item.done) p.accent else p.outline)
         )
     }
 }
 
-class WidgetActionReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != ACTION_WIDGET_TOGGLE) return
-        val id = intent.getLongExtra(EXTRA_ITEM_ID, -1L)
-        if (id < 0) return
-        val isTask = intent.getBooleanExtra(EXTRA_ITEM_TASK, false)
-        val pending = goAsync()
+/** Handles a tap on a widget row: ticks a habit, a checklist item or a task, then redraws every widget. */
+class WidgetToggleAction : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        val kind = parameters[KindKey] ?: return
+        val id = parameters[IdKey] ?: return
+        val habitId = parameters[HabitKey] ?: 0L
         val c = (context.applicationContext as HabitLairApp).container
-        c.scope.launch {
-            try {
-                if (isTask) {
+        withContext(Dispatchers.IO) {
+            val today = Dates.today()
+            when (kind) {
+                KIND_TASK -> {
                     val t = c.db.tasks().get(id)
                     if (t != null) c.repo.setTaskDone(id, !t.done)
-                } else {
+                }
+                KIND_SUB -> c.repo.toggleSub(id, habitId, today)
+                else -> {
                     val h = c.db.habits().get(id)
                     if (h != null) {
                         when (h.type) {
-                            HabitType.NUMERIC -> c.repo.addProgress(id, Dates.today(), h.step)
-                            HabitType.YES_NO -> c.repo.toggleHabit(id, Dates.today())
-                            else -> { /* timers and checklists are handled inside the app */ }
+                            HabitType.NUMERIC -> c.repo.addProgress(id, today, h.step)
+                            HabitType.YES_NO -> c.repo.toggleHabit(id, today)
+                            else -> { /* timers open the app */ }
                         }
                     }
                 }
-                updateAllWidgets(context.applicationContext)
-            } finally {
-                pending.finish()
             }
         }
+        updateAllWidgets(context)
     }
 }

@@ -16,6 +16,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -23,42 +24,68 @@ import com.habitlair.app.ai.AiConfig
 import com.habitlair.app.ai.AiException
 import com.habitlair.app.ai.ModelInfo
 import com.habitlair.app.data.Provider
+import kotlinx.coroutines.delay
 
-/** Model field plus a button that lists every model the provider says this key can use. */
+/**
+ * Model field that asks the provider which models this key can use as soon as a key is entered,
+ * says how many it found, and lets you pick from the full list (not just a few suggestions).
+ */
 @Composable
 fun ModelPicker(provider: Provider, baseUrl: String, apiKey: String, model: String, onModel: (String) -> Unit) {
-    var open by remember { mutableStateOf(false) }
-    OutlinedTextField(
-        model, { onModel(it) }, label = { Text("Model") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-        trailingIcon = { IconButton({ open = true }) { Icon(Icons.Filled.ArrowDropDown, "Show all available models") } },
-        supportingText = { Text("Tap the arrow to load every model your key can use.") }
-    )
-    if (open) ModelListDialog(provider, baseUrl, apiKey, model, { onModel(it); open = false }, { open = false })
-}
-
-@Composable
-private fun ModelListDialog(provider: Provider, baseUrl: String, apiKey: String, current: String, onPick: (String) -> Unit, onDismiss: () -> Unit) {
     val c = LocalContainer.current
-    var loading by remember { mutableStateOf(true) }
+    var open by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var models by remember { mutableStateOf<List<ModelInfo>>(emptyList()) }
-    var query by remember { mutableStateOf("") }
-    var chatOnly by remember { mutableStateOf(true) }
     var reload by remember { mutableIntStateOf(0) }
+    val needsKey = provider == Provider.GEMINI || provider == Provider.OPENAI || provider == Provider.ANTHROPIC
 
-    LaunchedEffect(reload) {
-        loading = true
+    LaunchedEffect(provider, baseUrl, apiKey, reload) {
+        models = emptyList()
         error = null
+        if (needsKey && apiKey.isBlank()) { loading = false; return@LaunchedEffect }
+        loading = true
+        delay(600)   // wait while the key is still being typed or pasted
         try {
-            models = c.ai.listModels(AiConfig(provider, baseUrl, current, apiKey.trim(), 0.7f))
+            models = c.ai.listModels(AiConfig(provider, baseUrl, model, apiKey.trim(), 0.7f))
         } catch (e: AiException) {
             error = e.friendly() + (e.httpCode?.let { " (HTTP $it)" } ?: "")
         } catch (e: Exception) {
-            error = "Couldn't load the list: ${e.message}"
+            error = "Couldn't load the model list: ${e.message}"
         }
         loading = false
     }
 
+    val chatModels = models.count { it.note != "not a chat model" }
+    OutlinedTextField(
+        model, { onModel(it) }, label = { Text("Model") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+        trailingIcon = {
+            if (loading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            else IconButton({ open = true }) { Icon(Icons.Filled.ArrowDropDown, "Show all available models") }
+        },
+        supportingText = {
+            Text(
+                when {
+                    needsKey && apiKey.isBlank() -> "Enter your API key and the full model list loads here."
+                    loading -> "Loading the models your key can use…"
+                    error != null -> error ?: ""
+                    models.isNotEmpty() -> "$chatModels chat models available (${models.size} in total). Tap the arrow to choose."
+                    else -> "Tap the arrow to choose a model."
+                },
+                color = if (error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    )
+    if (open) ModelListDialog(provider, models, loading, error, model, { reload++ }, { onModel(it); open = false }, { open = false })
+}
+
+@Composable
+private fun ModelListDialog(
+    provider: Provider, models: List<ModelInfo>, loading: Boolean, error: String?, current: String,
+    onReload: () -> Unit, onPick: (String) -> Unit, onDismiss: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    var chatOnly by remember { mutableStateOf(true) }
     val shown = models.filter { (!chatOnly || it.note != "not a chat model") && (query.isBlank() || it.id.contains(query, true) || it.label.contains(query, true)) }
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -78,11 +105,12 @@ private fun ModelListDialog(provider: Provider, baseUrl: String, apiKey: String,
                 }
                 when {
                     loading -> Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-                    error != null -> Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(error ?: "", color = MaterialTheme.colorScheme.error)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button({ reload++ }) { Text("Try again") }
-                            TextButton(onDismiss) { Text("Type the model name instead") }
+                    models.isEmpty() -> Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(error ?: "Enter your API key first, then the list loads.", color = MaterialTheme.colorScheme.error)
+                        Button(onReload) { Text("Try again") }
+                        if (provider.models.isNotEmpty()) {
+                            Text("Common models you can still pick:", style = MaterialTheme.typography.labelLarge)
+                            provider.models.forEach { m -> TextButton({ onPick(m) }) { Text(m) } }
                         }
                     }
                     else -> {
@@ -91,7 +119,7 @@ private fun ModelListDialog(provider: Provider, baseUrl: String, apiKey: String,
                             items(shown, key = { it.id }) { m ->
                                 ListItem(
                                     modifier = Modifier.clickable { onPick(m.id) },
-                                    colors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
+                                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                                     headlineContent = { Text(m.id) },
                                     supportingContent = { Text(listOfNotNull(m.label.takeIf { it != m.id }, m.note).joinToString(" · ")) },
                                     trailingContent = { if (m.id == current) Icon(Icons.Filled.Check, "Selected") }

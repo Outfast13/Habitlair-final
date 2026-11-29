@@ -79,6 +79,7 @@ class AiClient {
 
     private fun authHeaders(cfg: AiConfig): Map<String, String> = buildMap {
         if (cfg.provider == Provider.GEMINI) put("x-goog-api-key", cfg.apiKey)
+        else if (cfg.provider == Provider.ANTHROPIC) { put("x-api-key", cfg.apiKey); put("anthropic-version", "2023-06-01") }
         else if (cfg.apiKey.isNotBlank()) put("Authorization", "Bearer ${cfg.apiKey}")
         if (cfg.provider == Provider.OPENROUTER) { put("HTTP-Referer", "https://habitlair.app"); put("X-Title", "HabitLair") }
     }
@@ -93,8 +94,11 @@ class AiClient {
             val base = cfg.baseUrl.trim().trimEnd('/')
             if (base.isBlank()) throw AiException(AiException.Kind.CLIENT, null, "Base URL is empty.")
 
-            val gemini = cfg.provider == Provider.GEMINI
-            val url = if (gemini) "$base/models/${cfg.model.removePrefix("models/")}:generateContent" else "$base/chat/completions"
+            val url = when (cfg.provider) {
+                Provider.GEMINI -> "$base/models/${cfg.model.removePrefix("models/")}:generateContent"
+                Provider.ANTHROPIC -> "$base/messages"
+                else -> "$base/chat/completions"
+            }
             val headers = authHeaders(cfg)
 
             val start = SystemClock.elapsedRealtime()
@@ -112,6 +116,37 @@ class AiClient {
     private fun b64(bytes: ByteArray): String = Base64.encodeToString(bytes, Base64.NO_WRAP)
 
     private fun body(cfg: AiConfig, system: String, turns: List<ChatTurn>, json: Boolean, withTemp: Boolean): String =
+        if (cfg.provider == Provider.ANTHROPIC) anthropicBody(cfg, system, turns) else standardBody(cfg, system, turns, json, withTemp)
+
+    private fun anthropicBody(cfg: AiConfig, system: String, turns: List<ChatTurn>): String = buildJsonObject {
+        put("model", cfg.model)
+        put("max_tokens", 4096)
+        put("system", system)
+        put("temperature", cfg.temperature.coerceIn(0f, 1f))
+        put("messages", buildJsonArray {
+            turns.forEach { t ->
+                add(buildJsonObject {
+                    put("role", if (t.role == "user") "user" else "assistant")
+                    put("content", buildJsonArray {
+                        add(buildJsonObject { put("type", "text"); put("text", t.text.ifBlank { "(see the attachment)" }) })
+                        t.attachments.forEach { a ->
+                            val bytes = a.bytes
+                            val txt = a.text
+                            if (bytes != null && a.mime.startsWith("image/")) add(buildJsonObject {
+                                put("type", "image")
+                                put("source", buildJsonObject { put("type", "base64"); put("media_type", a.mime); put("data", b64(bytes)) })
+                            }) else if (bytes != null && a.mime == "application/pdf") add(buildJsonObject {
+                                put("type", "document")
+                                put("source", buildJsonObject { put("type", "base64"); put("media_type", "application/pdf"); put("data", b64(bytes)) })
+                            }) else if (txt != null) add(buildJsonObject { put("type", "text"); put("text", "Attached file \"${a.name}\":\n$txt") })
+                        }
+                    })
+                })
+            }
+        })
+    }.toString()
+
+    private fun standardBody(cfg: AiConfig, system: String, turns: List<ChatTurn>, json: Boolean, withTemp: Boolean): String =
         if (cfg.provider == Provider.GEMINI) buildJsonObject {
             put("systemInstruction", buildJsonObject { put("parts", buildJsonArray { add(buildJsonObject { put("text", system) }) }) })
             put("contents", buildJsonArray {
@@ -216,6 +251,14 @@ class AiClient {
     private fun parse(cfg: AiConfig, raw: String, ms: Long): AiResult {
         try {
             val root = parser.parseToJsonElement(raw).jsonObject
+            if (cfg.provider == Provider.ANTHROPIC) {
+                val text = root["content"]?.jsonArray?.mapNotNull { b ->
+                    val o = b as? JsonObject
+                    if (o?.get("type")?.jsonPrimitive?.contentOrNull == "text") o["text"]?.jsonPrimitive?.contentOrNull else null
+                }?.joinToString("") ?: ""
+                if (text.isBlank()) throw AiException(AiException.Kind.BAD_RESPONSE, null, "Claude returned no text (${root["stop_reason"]?.jsonPrimitive?.contentOrNull ?: "unknown reason"}).")
+                return AiResult(text, root["model"]?.jsonPrimitive?.contentOrNull ?: cfg.model, ms)
+            }
             if (cfg.provider == Provider.GEMINI) {
                 val cand = root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
                 val text = cand?.get("content")?.jsonObject?.get("parts")?.jsonArray
@@ -249,7 +292,7 @@ class AiClient {
     private val nonChatWords = listOf("embed", "whisper", "tts", "dall-e", "moderation", "davinci", "babbage", "transcribe", "imagen", "veo", "aqa", "speech", "image-generation")
 
     suspend fun listModels(cfg: AiConfig): List<ModelInfo> = withContext(Dispatchers.IO) {
-        if (cfg.apiKey.isBlank() && (cfg.provider == Provider.GEMINI || cfg.provider == Provider.OPENAI))
+        if (cfg.apiKey.isBlank() && (cfg.provider == Provider.GEMINI || cfg.provider == Provider.OPENAI || cfg.provider == Provider.ANTHROPIC))
             throw AiException(AiException.Kind.NO_KEY, null, "Enter your API key first, then load the model list.")
         val base = cfg.baseUrl.trim().trimEnd('/')
         if (base.isBlank()) throw AiException(AiException.Kind.CLIENT, null, "Base URL is empty.")
@@ -273,6 +316,23 @@ class AiClient {
                     token = root["nextPageToken"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                     pages++
                 } while (token != null && pages < 10)
+            } else if (cfg.provider == Provider.ANTHROPIC) {
+                var after: String? = null
+                var pages = 0
+                do {
+                    val url = "$base/models?limit=1000" + (after?.let { "&after_id=" + URLEncoder.encode(it, "UTF-8") } ?: "")
+                    val (code, text) = send(url, headers, null)
+                    if (code !in 200..299) throw httpError(code, text)
+                    val root = parser.parseToJsonElement(text).jsonObject
+                    root["data"]?.jsonArray?.forEach { m ->
+                        val o = m.jsonObject
+                        val id = o["id"]?.jsonPrimitive?.contentOrNull ?: return@forEach
+                        out += ModelInfo(id, o["display_name"]?.jsonPrimitive?.contentOrNull ?: id, null)
+                    }
+                    val more = root["has_more"]?.jsonPrimitive?.booleanOrNull == true
+                    after = if (more) root["last_id"]?.jsonPrimitive?.contentOrNull else null
+                    pages++
+                } while (after != null && pages < 10)
             } else {
                 val (code, text) = send("$base/models", headers, null)
                 if (code !in 200..299) throw httpError(code, text)

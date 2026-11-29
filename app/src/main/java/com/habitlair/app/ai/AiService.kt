@@ -27,6 +27,38 @@ class AiService(
         s to if (c.apiKey.isBlank() && c.provider != Provider.CUSTOM) null else c
     }
 
+    private val stopWords = setOf(
+        "the", "and", "for", "are", "was", "were", "did", "does", "have", "has", "had", "when", "where", "what", "which", "who", "why", "how",
+        "that", "this", "with", "from", "about", "went", "going", "gone", "tell", "show", "find", "search", "look", "remember", "write", "wrote",
+        "journal", "entry", "entries", "diary", "note", "notes", "please", "can", "could", "you", "your", "mine", "my", "me", "any", "all", "last",
+        "time", "day", "days", "ago", "into", "there", "then", "them", "they", "their", "been", "was", "also", "just", "some", "many", "much", "more"
+    )
+
+    /**
+     * Finds journal entries that match the words of the question, so "when did I go to Karachi?" can be answered
+     * from the whole journal and not only the latest entries. Matching entries are listed with full dates.
+     */
+    private suspend fun journalSearch(question: String): String {
+        val words = Regex("[\\p{L}\\p{N}]{3,}").findAll(question.lowercase()).map { it.value }.filter { it !in stopWords }.distinct().toList()
+        val all = db.journal().all()
+        if (all.isEmpty()) return "Journal search: the journal is empty."
+        if (words.isEmpty()) return "Journal search: no search words in the question (${all.size} entries exist in total)."
+        val hits = all.map { e ->
+            val hay = (e.title + " " + e.body + " " + e.tags).lowercase()
+            var score = 0
+            for (w in words) {
+                var i = hay.indexOf(w)
+                while (i >= 0) { score++; i = hay.indexOf(w, i + w.length) }
+            }
+            e to score
+        }.filter { it.second > 0 }.sortedWith(compareBy({ -it.second }, { -it.first.epochDay })).take(8)
+        if (hits.isEmpty()) return "Journal search for [" + words.joinToString(", ") + "]: no entries mention these words (searched all ${all.size} entries)."
+        return buildString {
+            appendLine("Journal search for [" + words.joinToString(", ") + "], best matches from all ${all.size} entries:")
+            hits.forEach { (e, _) -> appendLine("- ${Dates.fmtDate(e.epochDay)} mood=${e.mood}/5 \"${e.title}\": ${e.body.replace('\n', ' ').take(600)}") }
+        }
+    }
+
     private suspend fun requireConfig(): Pair<AppSettings, AiConfig> {
         val (s, c) = activeConfig()
         if (c == null) throw AiException(AiException.Kind.NO_KEY, null, "No API key set.")
@@ -61,7 +93,7 @@ class AiService(
         return AiOutcome(AiParser.breakdown(r.text), "${s.provider.label} · ${r.model}", null)
     }
 
-    private suspend fun contextBlock(): String {
+    private suspend fun contextBlock(question: String): String {
         val today = Dates.today()
         val habits = db.habits().all().filter { !it.archived }
         val done = db.habits().allCompletions().groupBy { it.habitId }.mapValues { m -> m.value.map { it.epochDay }.toSet() }
@@ -82,6 +114,7 @@ class AiService(
             appendLine("Recent journal:")
             if (journal.isEmpty()) appendLine("- (none)")
             journal.forEach { appendLine("- ${Dates.fmtDate(it.epochDay)} mood=${it.mood}/5: ${(it.title + " " + it.body).trim().take(160).replace('\n', ' ')}") }
+            appendLine(journalSearch(question))
         }
     }
 
@@ -127,8 +160,8 @@ class AiService(
                     if (bytes == null) notes += "${a.name} couldn't be opened as an image." else out += AiAttachment(a.name, "image/jpeg", bytes = bytes)
                 }
                 mime == "text/plain" -> out += AiAttachment(a.name, mime, text = f.readText().take(40_000))
-                provider == Provider.GEMINI && f.length() <= 18L * 1024 * 1024 &&
-                    (mime == "application/pdf" || mime.startsWith("audio/") || mime.startsWith("video/")) ->
+                ((provider == Provider.GEMINI && (mime == "application/pdf" || mime.startsWith("audio/") || mime.startsWith("video/"))) ||
+                    (provider == Provider.ANTHROPIC && mime == "application/pdf")) && f.length() <= 18L * 1024 * 1024 ->
                     out += AiAttachment(a.name, mime, bytes = f.readBytes())
                 else -> notes += "${a.name} was not sent: ${provider.label} can't read this kind of file."
             }
@@ -145,7 +178,7 @@ class AiService(
         val sys = buildString {
             append(s.systemPrompt.ifBlank { DEFAULT_PROMPT })
             append("\n\n").append(CHAT_RULES)
-            if (s.shareContext) append("\n\n").append(contextBlock())
+            if (s.shareContext) append("\n\n").append(contextBlock(userText))
             else append("\n\nThe user has turned context sharing off, so you cannot see their habits or tasks. Only propose create_* actions and say so if they ask about their data.")
             if (pending != null) append("\n\nPENDING PROPOSAL (shown to the user, not yet applied):\n").append(pending)
         }
@@ -173,6 +206,7 @@ You are in a chat with the user inside the HabitLair app. Behave like a normal, 
 - NEVER create or change anything in the app on your own. Only when you have a concrete plan the user seems happy with, include a "proposal". The app shows it to the user with an Apply button; nothing changes until they confirm.
 - If the user clearly confirms the PENDING PROPOSAL in their message (e.g. "yes", "do it", "go ahead"), set "apply_pending": true and write a short reply. If they ask for changes, send a new full proposal instead.
 - A message may start with [Replying to ...]: that quotes the earlier message the user is replying to.
+- "Journal search" in USER DATA lists real journal entries found by searching the user's whole journal for the words in their question. When they ask about past events (for example "when did I go to Karachi?"), answer from those entries with the exact dates and a short quote, and say plainly if nothing matched. Never invent entries.
 - When no data change is needed, set "proposal" to null.
 
 OUTPUT FORMAT: respond with ONLY one JSON object, no prose outside it, no markdown fences:

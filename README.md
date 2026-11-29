@@ -18,6 +18,7 @@ Kotlin · Jetpack Compose · Material 3 (Material You) · MVVM · Room · DataSt
 - Habits come in four kinds: yes/no, numeric value (goal or limit), timer, and checklist (done only when every item is checked). Each has its own control on the row; tapping the rest of the row does nothing. Long-press selects.
 - Voice notes: the mic next to titles and notes records an audio note. Only the AI chat's mic turns speech into text.
 - AI chat works only when an API is connected (Settings or the first-run sheet), supports photos/files, copy, reply, retry, and shows a plain-language reason when a request fails. The model list loads every model your key can use.
+- Providers: Gemini, OpenAI, Anthropic (Claude), OpenRouter and any OpenAI-compatible endpoint. The AI also searches your whole journal for the words in your question (e.g. "when did I go to Karachi?") when context sharing is on.
 - Three widgets (Material You, Midnight, Sunrise), each resizable down to 2 icons wide.
 - Tap a habit or task row to tick it. Long-press to select, then Edit, Move (up/down), Details or Delete.
 - Home-screen widget: tap a row to tick it; the circle on the right shows the state.

@@ -18,7 +18,7 @@ enum class Provider(
 ) {
     GEMINI(
         "Google Gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash",
-        listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro", "gemini-3.5-flash", "gemini-flash-latest", "gemini-flash-lite-latest")
+        listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro", "gemini-flash-latest", "gemini-flash-lite-latest")
     ),
     OPENAI(
         "OpenAI", "https://api.openai.com/v1", "gpt-4o-mini",
@@ -27,6 +27,10 @@ enum class Provider(
     OPENROUTER(
         "OpenRouter", "https://openrouter.ai/api/v1", "openai/gpt-4o-mini",
         listOf("openai/gpt-4o-mini", "google/gemini-2.5-flash", "anthropic/claude-sonnet-4.5", "meta-llama/llama-3.3-70b-instruct:free", "deepseek/deepseek-chat-v3.1:free")
+    ),
+    ANTHROPIC(
+        "Anthropic (Claude)", "https://api.anthropic.com/v1", "claude-sonnet-4-5",
+        listOf("claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5", "claude-opus-4-1", "claude-sonnet-4-0")
     ),
     CUSTOM("Custom (OpenAI-compatible)", "http://localhost:11434/v1", "", emptyList())
 }

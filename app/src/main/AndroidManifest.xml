@@ -59,7 +59,6 @@
 
         <receiver android:name=".work.ReminderReceiver" android:exported="false" />
         <receiver android:name=".work.ActionReceiver" android:exported="false" />
-        <receiver android:name=".widget.WidgetActionReceiver" android:exported="false" />
         <receiver android:name=".work.BootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
